@@ -202,27 +202,50 @@
     if (!body || !String(body).trim()) {
       return [{ heading: null, items: ['Bản phát hành gói cài đặt nhị phân (không có ghi chú bổ sung).'] }];
     }
-    const lines = String(body).replace(/\r\n/g, '\n').split('\n');
+    const rawLines = String(body).replace(/\r\n/g, '\n').split('\n');
+    const hasBullets = rawLines.some((l) => /^\s*(?:[-*+]|\d+\.)\s+\S/.test(l));
+
     const groups = [];
     let current = { heading: null, items: [] };
     let inCodeBlock = false;
+    let paragraphBuf = [];
 
-    for (const rawLine of lines) {
+    const flushParagraph = () => {
+      if (!paragraphBuf.length) return;
+      if (!hasBullets && current.heading !== '__skip__' && current.items.length < 6) {
+        const joined = paragraphBuf.join(' ').trim();
+        if (joined && !/^sponsorship/i.test(joined)) {
+          current.items.push(joined.length > 180 ? `${joined.slice(0, 177).trimEnd()}…` : joined);
+        }
+      }
+      paragraphBuf = [];
+    };
+
+    for (const rawLine of rawLines) {
       const line = rawLine.trim();
       if (line.startsWith('```')) {
+        flushParagraph();
         inCodeBlock = !inCodeBlock;
         continue;
       }
-      if (inCodeBlock || !line) continue;
+      if (inCodeBlock) continue;
+      if (!line) {
+        flushParagraph();
+        continue;
+      }
+      // Skip blockquotes and horizontal dividers
+      if (line.startsWith('>') || /^[-*_]{3,}$/.test(line)) {
+        continue;
+      }
 
       const hMatch = line.match(/^#{1,4}\s+(.+)$/);
       if (hMatch) {
+        flushParagraph();
         const title = hMatch[1].trim();
         if (current.items.length && current.heading !== '__skip__') {
           groups.push(current);
         }
-        // Skip embedded install command sections since we render a dedicated one-line installer panel
-        if (/cài đặt nhanh|lệnh cài|quick install|installation/i.test(title)) {
+        if (/cài đặt nhanh|lệnh cài|quick install|installation|sponsor/i.test(title)) {
           current = { heading: '__skip__', items: [] };
         } else {
           current = { heading: title, items: [] };
@@ -233,16 +256,24 @@
       if (current.heading === '__skip__') continue;
 
       const bMatch = line.match(/^[-*+]\s+(.+)$/) || line.match(/^\d+\.\s+(.+)$/);
-      const text = (bMatch ? bMatch[1] : line)
-        .replace(/`([^`]+)`/g, '$1')
-        .replace(/\*\*([^*]+)\*\*/g, '$1')
-        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-        .trim();
+      const clean = (str) =>
+        str
+          .replace(/`([^`]+)`/g, '$1')
+          .replace(/\*\*([^*]+)\*\*/g, '$1')
+          .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+          .trim();
 
-      if (text && current.items.length < 8) {
-        current.items.push(text);
+      if (bMatch) {
+        flushParagraph();
+        const text = clean(bMatch[1]);
+        if (text && current.items.length < 7) {
+          current.items.push(text);
+        }
+      } else if (!hasBullets) {
+        paragraphBuf.push(clean(line));
       }
     }
+    flushParagraph();
 
     if (current.items.length && current.heading !== '__skip__') {
       groups.push(current);
@@ -442,8 +473,19 @@
     $('kpi-leaks').innerHTML = `${nfInt.format(leakedCount)}<span class="kpi-unit">tệp code</span>`;
     $('kv-privacy').textContent = state.isBinaryRepo ? 'Tách riêng ở repo Private' : 'Kho công khai tiêu chuẩn';
 
-    const hasSums = assets.find((a) => /sha256/i.test(a.name));
-    $('kv-checksum').textContent = hasSums ? hasSums.name : '-';
+    const hasSums = assets.find((a) => /sha256|checksum/i.test(a.name));
+    $('kv-checksum').textContent = hasSums
+      ? hasSums.name.length > 26
+        ? `${hasSums.name.slice(0, 23)}…`
+        : hasSums.name
+      : '-';
+
+    const kpiSubEl = $('kpi-leaks').nextElementSibling;
+    if (kpiSubEl) {
+      kpiSubEl.innerHTML = state.isBinaryRepo
+        ? `<span class="pos">Đã ẩn source</span> · ${hasSums ? 'SHA-256 hợp lệ' : 'Gói biên dịch'}`
+        : `${leakedCount === 0 ? '0 tệp mã nguồn lẻ' : 'Có đính kèm source'} · ${hasSums ? 'Có tệp SHA-256' : 'Kho công khai'}`;
+    }
 
     // Render lightweight changelog
     $('changelog-meta').textContent = `${rel.tag_name} · ${formatDate(rel.published_at)}`;
@@ -510,9 +552,10 @@
   function renderChart(assets) {
     const chartEl = $('size-chart');
     const captionEl = $('chart-caption-list');
-    const binaries = (assets || [])
-      .filter((a) => (a.size || 0) > 1024)
+    const allBinaries = (assets || [])
+      .filter((a) => (a.size || 0) > 1024 && detectPlatform(a.name).rank < 9)
       .sort((a, b) => detectPlatform(a.name).rank - detectPlatform(b.name).rank);
+    const binaries = allBinaries.slice(0, 6);
 
     if (!binaries.length || typeof window.Charts === 'undefined') {
       chartEl.innerHTML = `<div class="empty-box">Không có gói nhị phân lớn hơn 1 KB để vẽ biểu đồ.</div>`;
@@ -520,13 +563,16 @@
       return;
     }
 
-    const labels = binaries.map((a) => {
+    const labels = binaries.map((a, i) => {
       if (a.name.endsWith('.deb')) return '.deb';
       if (a.name.endsWith('.run')) return '.run';
+      if (a.name.endsWith('.rpm')) return '.rpm';
+      if (a.name.includes('apple') || a.name.includes('macos') || a.name.includes('darwin')) return 'macOS';
+      if (a.name.includes('windows') || a.name.includes('msvc') || a.name.endsWith('.exe')) return 'win64';
+      if (a.name.includes('aarch64') || a.name.includes('arm64')) return 'arm64';
       if (a.name.endsWith('.tar.gz')) return '.tar.gz';
       if (a.name.endsWith('.zip')) return '.zip';
-      if (a.name.endsWith('.exe')) return '.exe';
-      return a.name.slice(0, 10);
+      return `gói ${i + 1}`;
     });
     const values = binaries.map((a) => +(a.size / (1024 * 1024)).toFixed(2));
     const rec = pickRecommendedAsset(binaries);
